@@ -121,7 +121,7 @@ class LivePreparationTests(unittest.TestCase):
         self.assertFalse(namespace["live_ready"]())
         namespace.update(today=lambda: datetime(2026, 12, 1).date(),
             edge=SimpleNamespace(
-                prepare_order=lambda on_event=None: None,
+                prepare_order=lambda on_event=None, quote_retry_delay=2: None,
                 wait_for_fill=lambda prepared=None, on_event=None, on_alert=None: None),
             get_meta=lambda: dict(last_signal_date="2026-11-30", last_candle_date="2026-11-27"))
         with self.assertRaisesRegex(ValueError, "completed today"):
@@ -135,7 +135,10 @@ class LivePreparationTests(unittest.TestCase):
 
     def test_buy_intent_precedes_submission_and_caps_all_in_cost(self):
         namespace, edge, saved, events = live_order_namespace()
-        namespace["place_market"](None, "1", "PHARMABEES-EQ", "BUY", 495, alloc=50000)
+        with patch.object(time, "time", return_value=1000):
+            namespace["place_market"](None, "1", "PHARMABEES-EQ", "BUY", 495, alloc=50000)
+        self.assertEqual(edge.prepare_order.call_args.kwargs["quote_retry_delay"], 10)
+        self.assertEqual(edge.prepare_order.call_args.kwargs["entry_deadline"], 1060)
         prepared = saved[0]["prepared"]
         cap = prepared["policy"]["max_price"]
         charges = namespace["etf_order_charges"]("PHARMABEES", "BUY", cap * 495)
@@ -146,6 +149,15 @@ class LivePreparationTests(unittest.TestCase):
         self.assertIs(edge.wait_for_fill.call_args.kwargs["prepared"], prepared)
         self.assertEqual(namespace["notify"].call_count, 1)
         self.assertLessEqual(len(edge.prepare_order.call_args.kwargs["correlation_id"]), 30)
+
+    def test_exhausted_quote_retries_never_submit_or_save_an_order_intent(self):
+        from tamingnifty.connect_dhan import DhanRateLimited
+        namespace, edge, saved, _ = live_order_namespace()
+        edge.prepare_order.side_effect = DhanRateLimited("HTTP 429 after three attempts")
+        with self.assertRaises(DhanRateLimited):
+            namespace["place_market"](None, "1", "PHARMABEES-EQ", "BUY", 495, alloc=50000)
+        edge.submit_prepared_order.assert_not_called()
+        self.assertEqual(saved, [])
 
     def test_over_budget_depth_and_intent_write_failure_submit_nothing(self):
         namespace, edge, _, _ = live_order_namespace()
@@ -172,6 +184,7 @@ class LivePreparationTests(unittest.TestCase):
         namespace, edge, _, _ = live_order_namespace("SELL")
         namespace["place_market"](None, "1", "PHARMABEES-EQ", "SELL", 495)
         self.assertIsNone(edge.prepare_order.call_args.kwargs["entry_deadline"])
+        self.assertEqual(edge.prepare_order.call_args.kwargs["quote_retry_delay"], 10)
 
     def test_live_buy_reserves_one_percent_move_and_entry_fees(self):
         namespace, inserts, _, _ = buy_namespace()

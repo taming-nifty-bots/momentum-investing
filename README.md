@@ -24,7 +24,7 @@ self-contained, scheduled container jobs.
   Never copy paper holdings, P&L, targets or rebalance stamps into the live ledger.
   Switching back to false selects paper; it does **not** liquidate live holdings.
 - First eligible session is December 1, subject to the verified NSE calendar.
-  Existing schedules are signal **08:05 IST**, executor **09:29 IST**.
+  Schedules are signal **08:05 IST**, executor **09:20 IST** (03:50 UTC).
   The signal must complete successfully that morning before orders are allowed.
   A missed first session can retry later; no mid-month refill after completion.
 - Rs200,000 is the entire budget, not Rs200,000 plus fees. Freed cash is split
@@ -32,8 +32,10 @@ self-contained, scheduled container jobs.
   each. Fewer names can receive larger allocations, up to almost the full book.
   Retained winners are neither trimmed nor topped up.
 - Live buys reserve a 1% price move plus entry charges when sizing, then use a
-  fresh depth-priced CNC LIMIT, bounded by their cash allocation and a 15-second
-  long-entry deadline. Repricing cannot raise the cap. Pending/partial fills,
+  fresh depth-priced CNC LIMIT, bounded by their cash allocation. Quote
+  preparation has a 60-second BUY budget; after the initial quote the shared
+  helper still caps the long-entry deadline at 15 seconds. Repricing cannot
+  raise the cap. Pending/partial fills,
   submission ambiguity or failed writes stop the durable guard for manual
   reconciliation; they are never automatically treated as zero-fill failures.
 - An order intent (including correlation ID and prepared LIMIT policy) is saved
@@ -48,6 +50,24 @@ self-contained, scheduled container jobs.
   authorization and the job's static egress IP whitelist. Broker fills, these
   account prerequisites and contract-note charges remain unverified by offline tests.
   Existing blocked tax classifications and provisional DP charges remain unchanged.
+
+### Quote429 retries (December1)
+
+Momentum opts into the shared `tamingnifty`2.4.8 quote retry policy:
+three total attempts, waiting10 seconds then20 seconds after rate limits.
+The same policy applies to fresh preparation and same-order repricing,
+for buys and sells; no order submission is automatically retried.
+Each429 appears in the existing batched order timeline with the configured
+delays. Exhausted retries propagate to the existing fail-stop guard.
+Quotes remain subject to freshness checks; deadlines and broker order status
+are rechecked before modification. A retry can outlast the entry deadline,
+but cannot authorize a late BUY modification.
+
+Interceptor and other default callers retain2/4-second waits. No per-bot
+retry loop or shared Mongo limiter is introduced. These longer waits and the
+earlier schedule are operational choices, not a guarantee against blocking
+or evidence that other bots caused today's429s. Signal timing and strategy
+selection/stop/rebalance rules are unchanged.
 
 ### Allocated cash and charge accounting
 

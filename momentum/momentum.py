@@ -246,8 +246,8 @@ def place_market(conn, secid, tsym, side, qty, alloc=None):
         event(f"{side} {tsym} x{qty} | preparing fresh depth")
         prepared = edge.prepare_order(
             conn, secid, side, qty, "NSE_EQ", "CNC",
-            entry_deadline=time.time() + 15 if side == "BUY" else None,
-            correlation_id=order_key, on_event=event)
+            entry_deadline=time.time() + 60 if side == "BUY" else None,
+            correlation_id=order_key, on_event=event, quote_retry_delay=10)
         if side == "BUY":
             if alloc is None or not math.isfinite(alloc) or alloc <= 0:
                 raise ValueError("Live BUY needs a finite positive allocation")
@@ -479,6 +479,8 @@ def live_ready():
         return False
     if "on_event" not in inspect.signature(edge.prepare_order).parameters:
         raise RuntimeError("Live execution requires tamingnifty 2.4.7 event hooks")
+    if "quote_retry_delay" not in inspect.signature(edge.prepare_order).parameters:
+        raise RuntimeError("Momentum quote cooldown requires tamingnifty 2.4.8; rebuild first")
     for hook in ("prepared", "on_event", "on_alert"):
         if hook not in inspect.signature(edge.wait_for_fill).parameters:
             raise RuntimeError("Live execution missing wait_for_fill hook: " + hook)

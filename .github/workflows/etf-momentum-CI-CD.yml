@@ -100,4 +100,5 @@ jobs:
             az containerapp job update \
               --name ${{ secrets.ETF_MOMENTUM_JOB_NAME }} \
               --resource-group ${{ secrets.RESOURCE_GROUP }} \
+              --cron-expression "50 3 * * 1-5" \
               --image ${{ secrets.ACR_NAME }}.azurecr.io/${{ env.MOMENTUM_IMAGE_NAME }}
