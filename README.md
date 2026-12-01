@@ -32,12 +32,16 @@ self-contained, scheduled container jobs.
   each. Fewer names can receive larger allocations, up to almost the full book.
   Retained winners are neither trimmed nor topped up.
 - Live buys reserve a 1% price move plus entry charges when sizing, then use a
-  fresh depth-priced CNC LIMIT, bounded by their cash allocation. Quote
-  preparation has a 60-second BUY budget; after the initial quote the shared
-  helper still caps the long-entry deadline at 15 seconds. Repricing cannot
-  raise the cap. Pending/partial fills,
+  fresh depth-priced CNC LIMIT, bounded by their cash allocation and original
+  1% entry price cap. There is no preparation or BUY cancellation deadline.
+  BUY and SELL monitor/reprice the same order until broker terminal status or
+  an error, rather than stopping after a ten-second monitoring pass.
+  Unresolved pending/partial fills after interruption,
   submission ambiguity or failed writes stop the durable guard for manual
   reconciliation; they are never automatically treated as zero-fill failures.
+- After each successful live BUY or SELL, persist the fill/position/accounting
+  and notify, then sleep30 seconds before continuing. Skips, rejections,
+  unresolved orders and paper simulations do not get this completion pause.
 - An order intent (including correlation ID and prepared LIMIT policy) is saved
   before submission in the existing live orders collection. Broker responses
   are persisted before the batched Slack timeline. Errors are immediate.
@@ -53,15 +57,19 @@ self-contained, scheduled container jobs.
 
 ### Quote429 retries (December1)
 
-Momentum opts into the shared `tamingnifty`2.4.8 quote retry policy:
-three total attempts, waiting10 seconds then20 seconds after rate limits.
+Momentum opts into the shared `tamingnifty`2.4.9 quote retry policy:
+five total attempts, waiting10/20/40/80 seconds after rate limits.
 The same policy applies to fresh preparation and same-order repricing,
 for buys and sells; no order submission is automatically retried.
 Each429 appears in the existing batched order timeline with the configured
 delays. Exhausted retries propagate to the existing fail-stop guard.
-Quotes remain subject to freshness checks; deadlines and broker order status
-are rechecked before modification. A retry can outlast the entry deadline,
-but cannot authorize a late BUY modification.
+Quotes remain subject to freshness checks; broker order status is rechecked
+before modification. Removing Momentum's deadlines does not remove entry
+depth/spread checks, the original1% price cap or cash caps. Invalid entry depth
+still requests cancellation and reconciles the result, including partial fills.
+The external Azure job timeout and exchange DAY-order lifecycle still apply:
+there is no promise of unlimited worker life or a fill. Interruption or API
+failure can leave an order live; the guard then requires manual reconciliation.
 
 Interceptor and other default callers retain2/4-second waits. No per-bot
 retry loop or shared Mongo limiter is introduced. These longer waits and the

@@ -121,8 +121,10 @@ class LivePreparationTests(unittest.TestCase):
         self.assertFalse(namespace["live_ready"]())
         namespace.update(today=lambda: datetime(2026, 12, 1).date(),
             edge=SimpleNamespace(
-                prepare_order=lambda on_event=None, quote_retry_delay=2: None,
-                wait_for_fill=lambda prepared=None, on_event=None, on_alert=None: None),
+                prepare_order=lambda on_event=None, quote_retry_delay=2, quote_retry_tries=3,
+                    entry_without_deadline=False: None,
+                wait_for_fill=lambda prepared=None, on_event=None, on_alert=None,
+                    until_terminal=False: None),
             get_meta=lambda: dict(last_signal_date="2026-11-30", last_candle_date="2026-11-27"))
         with self.assertRaisesRegex(ValueError, "completed today"):
             namespace["live_ready"]()
@@ -138,7 +140,10 @@ class LivePreparationTests(unittest.TestCase):
         with patch.object(time, "time", return_value=1000):
             namespace["place_market"](None, "1", "PHARMABEES-EQ", "BUY", 495, alloc=50000)
         self.assertEqual(edge.prepare_order.call_args.kwargs["quote_retry_delay"], 10)
-        self.assertEqual(edge.prepare_order.call_args.kwargs["entry_deadline"], 1060)
+        self.assertNotIn("entry_deadline", edge.prepare_order.call_args.kwargs)
+        self.assertTrue(edge.prepare_order.call_args.kwargs["entry_without_deadline"])
+        self.assertEqual(edge.prepare_order.call_args.kwargs["quote_retry_tries"], 5)
+        self.assertTrue(edge.wait_for_fill.call_args.kwargs["until_terminal"])
         prepared = saved[0]["prepared"]
         cap = prepared["policy"]["max_price"]
         charges = namespace["etf_order_charges"]("PHARMABEES", "BUY", cap * 495)
@@ -153,7 +158,7 @@ class LivePreparationTests(unittest.TestCase):
     def test_exhausted_quote_retries_never_submit_or_save_an_order_intent(self):
         from tamingnifty.connect_dhan import DhanRateLimited
         namespace, edge, saved, _ = live_order_namespace()
-        edge.prepare_order.side_effect = DhanRateLimited("HTTP 429 after three attempts")
+        edge.prepare_order.side_effect = DhanRateLimited("HTTP 429 after five attempts")
         with self.assertRaises(DhanRateLimited):
             namespace["place_market"](None, "1", "PHARMABEES-EQ", "BUY", 495, alloc=50000)
         edge.submit_prepared_order.assert_not_called()
@@ -183,8 +188,11 @@ class LivePreparationTests(unittest.TestCase):
     def test_sell_has_no_long_entry_budget_or_deadline(self):
         namespace, edge, _, _ = live_order_namespace("SELL")
         namespace["place_market"](None, "1", "PHARMABEES-EQ", "SELL", 495)
-        self.assertIsNone(edge.prepare_order.call_args.kwargs["entry_deadline"])
+        self.assertNotIn("entry_deadline", edge.prepare_order.call_args.kwargs)
+        self.assertFalse(edge.prepare_order.call_args.kwargs["entry_without_deadline"])
         self.assertEqual(edge.prepare_order.call_args.kwargs["quote_retry_delay"], 10)
+        self.assertEqual(edge.prepare_order.call_args.kwargs["quote_retry_tries"], 5)
+        self.assertTrue(edge.wait_for_fill.call_args.kwargs["until_terminal"])
 
     def test_live_buy_reserves_one_percent_move_and_entry_fees(self):
         namespace, inserts, _, _ = buy_namespace()
@@ -193,10 +201,32 @@ class LivePreparationTests(unittest.TestCase):
         namespace["compute_accounts"] = lambda: dict(available_for_trading=50000)
         namespace["place_market"] = Mock(return_value=dict(
             orderStatus="TRADED", averageTradedPrice=101))
+        namespace["time"] = SimpleNamespace(sleep=Mock())
         namespace["buy"](None, "PHARMABEES", "1", "PHARMABEES-EQ", "Healthcare", 50000)
         pos = inserts[0]
         self.assertLessEqual(pos["capital_deployed"] + pos["charges"]["total"], 50000)
         self.assertEqual(namespace["place_market"].call_args.kwargs["alloc"], 50000)
+        namespace["time"].sleep.assert_called_once_with(30)
+
+    def test_completion_pause_requires_a_saved_successful_live_buy(self):
+        for case in ("paper", "rejected", "write_failed"):
+            namespace, inserts, _, _ = buy_namespace()
+            sleeper = Mock()
+            namespace["time"] = SimpleNamespace(sleep=sleeper)
+            namespace["live_trading"] = case != "paper"
+            namespace["compute_accounts"] = lambda: dict(available_for_trading=50000)
+            namespace["place_market"] = Mock(return_value=dict(
+                orderStatus="TRADED", averageTradedPrice=100))
+            if case == "rejected":
+                namespace["filled"] = lambda order: False
+                namespace["why_failed"] = lambda order: "rejected"
+            if case == "write_failed":
+                namespace["positions"].insert_one = Mock(side_effect=RuntimeError("write failed"))
+                with self.assertRaises(RuntimeError):
+                    namespace["buy"](None, "PHARMABEES", "1", "PHARMABEES", "Healthcare", 50000)
+            else:
+                namespace["buy"](None, "PHARMABEES", "1", "PHARMABEES", "Healthcare", 50000)
+            sleeper.assert_not_called()
 
     def test_live_ltp_never_falls_back_to_daily_close(self):
         namespace = dict(live_trading=True,
@@ -296,7 +326,16 @@ class LivePreparationTests(unittest.TestCase):
                 patch.object(bot.edge.requests, "get", side_effect=get), \
                 patch.object(bot.util, "ist_now", return_value=datetime(2026, 12, 1, 9, 29)) as clock, \
                 patch.object(bot.util, "get_public_ip", return_value="test"), \
-                patch.object(bot.time, "sleep"):
+                patch.object(bot.time, "sleep") as sleep:
+            def paused(seconds):
+                if seconds == 30:
+                    self.assertEqual(documents["etf_orders_test_live"][-1]["orderStatus"], "TRADED")
+                    position = documents["etf_positions_test_live"][0]
+                    expected = "active" if len(requests) == 1 else "closed"
+                    self.assertEqual(position["status"], expected)
+                    self.assertTrue(any(doc["_id"] == "accounts"
+                                        for doc in documents["etf_state_test_live"]))
+            sleep.side_effect = paused
             bot.main()
             count = len(requests)
             bot.main()
@@ -308,6 +347,8 @@ class LivePreparationTests(unittest.TestCase):
             clock.return_value = datetime(2026, 12, 2, 9, 29)
             bot.main()
             bot.main()
+            self.assertEqual([call.args[0] for call in sleep.call_args_list
+                              if call.args[0] == 30], [30, 30])
         self.assertEqual(count, 1)
         self.assertEqual(len(requests), 2, "Same-day sale rerun must not submit another order")
         self.assertGreater(requests[0]["price"], 100, "BUY must price from the ask, with cushion")

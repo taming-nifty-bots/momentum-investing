@@ -246,7 +246,7 @@ def place_market(conn, secid, tsym, side, qty, alloc=None):
         event(f"{side} {tsym} x{qty} | preparing fresh depth")
         prepared = edge.prepare_order(
             conn, secid, side, qty, "NSE_EQ", "CNC",
-            entry_deadline=time.time() + 60 if side == "BUY" else None,
+            entry_without_deadline=side == "BUY", quote_retry_tries=5,
             correlation_id=order_key, on_event=event, quote_retry_delay=10)
         if side == "BUY":
             if alloc is None or not math.isfinite(alloc) or alloc <= 0:
@@ -266,7 +266,7 @@ def place_market(conn, secid, tsym, side, qty, alloc=None):
             {"_id": order_key}, {"$set": dict(order)}, upsert=False),
                     "submitted order", require_match=True)
         result = edge.wait_for_fill(conn, order["orderId"], prepared=prepared,
-                                    on_event=event, on_alert=notify)
+                                    on_event=event, on_alert=notify, until_terminal=True)
         check_write(orders.update_one(
             {"_id": order_key}, {"$set": dict(result)}), "broker result", require_match=True)
         if (result.get("quantity") != qty or result.get("transactionType") != side
@@ -342,6 +342,8 @@ def sell(conn, pos, reason):
     notify(f"MOMENTUM: SOLD {sym} x{qty} @ {avg:.2f} ({reason}) "
            f"net_after_estimated_charges=Rs{net_pnl:.2f} | gross=Rs{pnl:.2f} "
            f"estimated_charges=Rs{charges['total']:.2f} | gross_roi={roi:.1f}%")
+    if live_trading:
+        time.sleep(30)
     return round(avg * qty, 2)
 
 
@@ -423,6 +425,8 @@ def buy(conn, sym, secid, tsym, bucket, alloc):
     }), "new position")
     save_accounts()             # derived from the positions, so recompute AFTER the write
     notify(f"MOMENTUM: BOUGHT {sym} x{qty} @ {avg:.2f} (Rs{spend:.0f})")
+    if live_trading:
+        time.sleep(30)
     return True
 
 
@@ -479,9 +483,10 @@ def live_ready():
         return False
     if "on_event" not in inspect.signature(edge.prepare_order).parameters:
         raise RuntimeError("Live execution requires tamingnifty 2.4.7 event hooks")
-    if "quote_retry_delay" not in inspect.signature(edge.prepare_order).parameters:
-        raise RuntimeError("Momentum quote cooldown requires tamingnifty 2.4.8; rebuild first")
-    for hook in ("prepared", "on_event", "on_alert"):
+    for hook in ("quote_retry_delay", "quote_retry_tries", "entry_without_deadline"):
+        if hook not in inspect.signature(edge.prepare_order).parameters:
+            raise RuntimeError("Momentum execution requires tamingnifty 2.4.9 hook: " + hook)
+    for hook in ("prepared", "on_event", "on_alert", "until_terminal"):
         if hook not in inspect.signature(edge.wait_for_fill).parameters:
             raise RuntimeError("Live execution missing wait_for_fill hook: " + hook)
     meta = get_meta()
